@@ -203,7 +203,7 @@ pub fn render_mobileconfig(server_url: &str, server_ips: &[String], display_name
       <key>PayloadDisplayName</key>
       <string>{esc_name}</string>
       <key>PayloadIdentifier</key>
-      <string>dev.triac.smarterdns.dns</string>
+      <string>fi.ip0.smarterdns.dns</string>
       <key>PayloadType</key>
       <string>com.apple.dnsSettings.managed</string>
       <key>PayloadUUID</key>
@@ -215,7 +215,7 @@ pub fn render_mobileconfig(server_url: &str, server_ips: &[String], display_name
   <key>PayloadDisplayName</key>
   <string>{esc_name}</string>
   <key>PayloadIdentifier</key>
-  <string>dev.triac.smarterdns</string>
+  <string>fi.ip0.smarterdns</string>
   <key>PayloadRemovalDisallowed</key>
   <false/>
   <key>PayloadType</key>
@@ -237,17 +237,17 @@ mod tests {
     #[test]
     fn renders_valid_mobileconfig_xml() {
         let xml = render_mobileconfig(
-            "https://dns.ip0.fi:8443/deadbeef",
+            "https://dns.svc.ip0.fi:8443/deadbeef",
             &[
                 "95.217.73.29".into(),
                 "95.217.224.163".into(),
                 "95.217.200.174".into(),
             ],
-            "smarterdns (tusby)",
+            "smarterdns (ip0.fi)",
         );
         assert!(xml.contains("com.apple.dnsSettings.managed"));
         assert!(xml.contains("<string>HTTPS</string>"));
-        assert!(xml.contains("https://dns.ip0.fi:8443/deadbeef"));
+        assert!(xml.contains("https://dns.svc.ip0.fi:8443/deadbeef"));
         assert!(xml.contains("95.217.73.29"));
         assert!(xml.contains("95.217.224.163"));
         assert!(xml.contains("95.217.200.174"));
