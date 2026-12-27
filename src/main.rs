@@ -149,7 +149,12 @@ fn main() -> ExitCode {
                 eprintln!("error: --config <PATH> is required");
                 return ExitCode::FAILURE;
             };
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 4))
+                .unwrap_or(2);
             let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(workers)
+                .max_blocking_threads(2)
                 .enable_all()
                 .build()
                 .expect("tokio runtime");

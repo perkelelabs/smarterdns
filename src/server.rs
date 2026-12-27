@@ -1,4 +1,4 @@
-//! Shared DNS engine, auto-reloading TLS resolver, DoT (RFC 7858), DoH (RFC 8484), and optional UDP/TCP listeners.
+//! Shared DNS engine, singleflight dedup, auto-reloading TLS resolver, pipelined DoT (RFC 7858), DoH (RFC 8484), and optional UDP/TCP listeners.
 
 use crate::blocklist_sync;
 use crate::cache::{CacheHit, CacheKey, DnsCache};
@@ -24,21 +24,25 @@ use rustls::pki_types::CertificateDer;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use serde::Serialize;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock as StdRwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_rustls::TlsAcceptor;
 
 const QUERY_LOG_CAP: usize = 200;
+const MAX_PIPELINED_PER_CONN: usize = 64;
+
+type SharedUpstreamResp = Option<(Arc<[u8]>, Arc<str>)>;
+type InflightWaiters = HashMap<CacheKey, Vec<oneshot::Sender<SharedUpstreamResp>>>;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct QueryLogEntry {
@@ -71,11 +75,50 @@ pub struct StatsSnapshot {
     pub upstreams: Vec<UpstreamStat>,
 }
 
+struct SingleflightGuard<'a> {
+    map: &'a Mutex<InflightWaiters>,
+    key: CacheKey,
+    finished: bool,
+}
+
+impl<'a> SingleflightGuard<'a> {
+    fn complete(mut self, result: SharedUpstreamResp) {
+        self.finished = true;
+        if let Some(waiters) = self
+            .map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key)
+        {
+            for w in waiters {
+                let _ = w.send(result.clone());
+            }
+        }
+    }
+}
+
+impl Drop for SingleflightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished
+            && let Some(waiters) = self
+                .map
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.key)
+        {
+            for w in waiters {
+                let _ = w.send(None);
+            }
+        }
+    }
+}
+
 pub struct Engine {
     cfg: Config,
     filter: Arc<RwLock<Filter>>,
     state: Arc<RwLock<RuntimeState>>,
     cache: Mutex<DnsCache>,
+    inflight: Mutex<InflightWaiters>,
     pool: Arc<UpstreamPool>,
     total: AtomicU64,
     blocked: AtomicU64,
@@ -97,6 +140,7 @@ impl Engine {
 
         Ok(Arc::new(Self {
             cache: Mutex::new(DnsCache::new(cfg.cache_max_entries)),
+            inflight: Mutex::new(HashMap::new()),
             cfg,
             filter,
             state,
@@ -113,8 +157,11 @@ impl Engine {
         if norm.is_empty() {
             return;
         }
-        self.filter.write().await.allow_domain(&norm);
-        let mut st = self.state.write().await;
+        self.filter
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .allow_domain(&norm);
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         st.block.retain(|d| d != &norm);
         if !st.allow.contains(&norm) {
             st.allow.push(norm);
@@ -127,8 +174,11 @@ impl Engine {
         if norm.is_empty() {
             return;
         }
-        self.filter.write().await.block_domain(&norm);
-        let mut st = self.state.write().await;
+        self.filter
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .block_domain(&norm);
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         st.allow.retain(|d| d != &norm);
         if !st.block.contains(&norm) {
             st.block.push(norm);
@@ -142,7 +192,10 @@ impl Engine {
         } else {
             Some(Instant::now() + Duration::from_secs(minutes * 60))
         };
-        self.filter.write().await.set_pause_until(until);
+        self.filter
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_pause_until(until);
     }
 
     pub async fn stats(&self) -> StatsSnapshot {
@@ -155,7 +208,7 @@ impl Engine {
             (blocked as f64 * 100.0) / total as f64
         };
         let (blocklist_rules, pause_until) = {
-            let f = self.filter.read().await;
+            let f = self.filter.read().unwrap_or_else(|e| e.into_inner());
             (f.block_count(), f.pause_until())
         };
         let now = Instant::now();
@@ -166,7 +219,6 @@ impl Engine {
         let upstreams = self
             .pool
             .health_snapshot()
-            .await
             .into_iter()
             .map(|u| UpstreamStat {
                 name: u.name,
@@ -189,11 +241,16 @@ impl Engine {
     }
 
     pub async fn recent_queries(&self) -> Vec<QueryLogEntry> {
-        self.log.lock().await.iter().cloned().collect()
+        self.log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
     }
 
-    async fn push_log(&self, entry: QueryLogEntry) {
-        let mut q = self.log.lock().await;
+    fn push_log(&self, entry: QueryLogEntry) {
+        let mut q = self.log.lock().unwrap_or_else(|e| e.into_inner());
         if q.len() >= QUERY_LOG_CAP {
             q.pop_back();
         }
@@ -208,7 +265,11 @@ impl Engine {
         self.total.fetch_add(1, Ordering::Relaxed);
 
         let now = Instant::now();
-        let decision = self.filter.read().await.decide(&question.qname, now);
+        let decision = self
+            .filter
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .decide_normalized(&question.qname, now);
 
         match decision {
             Decision::Override(ip) => {
@@ -225,8 +286,7 @@ impl Engine {
                     action: "override".into(),
                     upstream: "local".into(),
                     latency_ms: start.elapsed().as_secs_f64() * 1000.0,
-                })
-                .await;
+                });
                 return resp;
             }
             Decision::Blocked => {
@@ -240,19 +300,18 @@ impl Engine {
                     action: "blocked".into(),
                     upstream: "filter".into(),
                     latency_ms: start.elapsed().as_secs_f64() * 1000.0,
-                })
-                .await;
+                });
                 return resp;
             }
             Decision::Allow => {}
         }
 
-        let key = CacheKey {
-            qname: question.qname.clone(),
-            qtype: question.qtype,
-            qclass: question.qclass,
-        };
-        let cached_hit = self.cache.lock().await.get(&key, now);
+        let key = CacheKey::new(&question.qname, question.qtype, question.qclass);
+        let cached_hit = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key, now);
         let stale_fallback = match cached_hit {
             CacheHit::Fresh {
                 mut packet,
@@ -270,10 +329,12 @@ impl Engine {
                     tokio::spawn(async move {
                         if let Ok((resp, _)) = eng.pool.query(&q_clone).await {
                             let ttl = extract_min_ttl(&resp).unwrap_or(60);
-                            eng.cache
-                                .lock()
-                                .await
-                                .insert(k_clone, resp, ttl, Instant::now());
+                            eng.cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                                k_clone,
+                                &resp,
+                                ttl,
+                                Instant::now(),
+                            );
                         }
                     });
                 }
@@ -285,12 +346,75 @@ impl Engine {
                     action: "cached".into(),
                     upstream: "cache".into(),
                     latency_ms: start.elapsed().as_secs_f64() * 1000.0,
-                })
-                .await;
+                });
                 return packet;
             }
             CacheHit::Stale { packet } => Some(packet),
             CacheHit::Miss => None,
+        };
+
+        // Singleflight deduplication: coalesce concurrent cache-miss queries for the same key.
+        let waiter_rx = {
+            let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(waiters) = map.get_mut(&key) {
+                let (wtx, wrx) = oneshot::channel();
+                waiters.push(wtx);
+                Some(wrx)
+            } else {
+                map.insert(key.clone(), Vec::new());
+                None
+            }
+        };
+
+        if let Some(rx) = waiter_rx {
+            if let Ok(Some((shared_resp, upstream_name))) = rx.await {
+                self.cached.fetch_add(1, Ordering::Relaxed);
+                let mut resp = shared_resp.to_vec();
+                rewrite_txid(&mut resp, question.txid);
+                if let Some(orig_ttl) = extract_min_ttl(&resp) {
+                    rewrite_ttls(&mut resp, orig_ttl.min(self.cfg.client_ttl_max));
+                }
+                self.push_log(QueryLogEntry {
+                    ts: format_utc_hms(),
+                    client: client.to_owned(),
+                    domain: question.qname,
+                    qtype: qtype_name(question.qtype).to_owned(),
+                    action: "coalesced".into(),
+                    upstream: upstream_name.as_ref().to_owned(),
+                    latency_ms: start.elapsed().as_secs_f64() * 1000.0,
+                });
+                return resp;
+            }
+            if let Some(mut stale) = stale_fallback {
+                rewrite_txid(&mut stale, question.txid);
+                rewrite_ttls(&mut stale, 15);
+                self.push_log(QueryLogEntry {
+                    ts: format_utc_hms(),
+                    client: client.to_owned(),
+                    domain: question.qname,
+                    qtype: qtype_name(question.qtype).to_owned(),
+                    action: "stale".into(),
+                    upstream: "cache".into(),
+                    latency_ms: start.elapsed().as_secs_f64() * 1000.0,
+                });
+                return stale;
+            }
+            self.push_log(QueryLogEntry {
+                ts: format_utc_hms(),
+                client: client.to_owned(),
+                domain: question.qname,
+                qtype: qtype_name(question.qtype).to_owned(),
+                action: "servfail".into(),
+                upstream: "none".into(),
+                latency_ms: start.elapsed().as_secs_f64() * 1000.0,
+            });
+            return build_error_response(raw_query, RCODE_SERVFAIL);
+        }
+
+        let guard = SingleflightGuard {
+            map: &self.inflight,
+            key: key.clone(),
+            finished: false,
         };
 
         match self.pool.query(raw_query).await {
@@ -302,11 +426,17 @@ impl Engine {
                     } else {
                         60
                     });
-                    self.cache
-                        .lock()
-                        .await
-                        .insert(key, resp.clone(), ttl, Instant::now());
+                    self.cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                        key,
+                        &resp,
+                        ttl,
+                        Instant::now(),
+                    );
                 }
+                guard.complete(Some((
+                    Arc::from(resp.as_slice()),
+                    Arc::clone(&upstream_name),
+                )));
                 rewrite_txid(&mut resp, question.txid);
                 if let Some(orig_ttl) = extract_min_ttl(&resp) {
                     rewrite_ttls(&mut resp, orig_ttl.min(self.cfg.client_ttl_max));
@@ -321,13 +451,13 @@ impl Engine {
                     } else {
                         "forwarded".into()
                     },
-                    upstream: upstream_name,
+                    upstream: upstream_name.as_ref().to_owned(),
                     latency_ms: start.elapsed().as_secs_f64() * 1000.0,
-                })
-                .await;
+                });
                 resp
             }
             Err(_) => {
+                guard.complete(None);
                 if let Some(mut stale) = stale_fallback {
                     rewrite_txid(&mut stale, question.txid);
                     rewrite_ttls(&mut stale, 15);
@@ -339,8 +469,7 @@ impl Engine {
                         action: "stale".into(),
                         upstream: "cache".into(),
                         latency_ms: start.elapsed().as_secs_f64() * 1000.0,
-                    })
-                    .await;
+                    });
                     stale
                 } else {
                     self.push_log(QueryLogEntry {
@@ -351,13 +480,19 @@ impl Engine {
                         action: "servfail".into(),
                         upstream: "none".into(),
                         latency_ms: start.elapsed().as_secs_f64() * 1000.0,
-                    })
-                    .await;
+                    });
                     build_error_response(raw_query, RCODE_SERVFAIL)
                 }
             }
         }
     }
+}
+
+fn frame_dns_message(resp: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(2 + resp.len());
+    frame.extend_from_slice(&(resp.len() as u16).to_be_bytes());
+    frame.extend_from_slice(resp);
+    frame
 }
 
 fn format_utc_hms() -> String {
@@ -395,7 +530,7 @@ fn load_certified_key(cert_path: &Path, key_path: &Path) -> Result<Arc<Certified
 
 #[derive(Debug)]
 struct ReloadableCertResolver {
-    current: StdRwLock<Arc<CertifiedKey>>,
+    current: RwLock<Arc<CertifiedKey>>,
     cert_path: PathBuf,
     key_path: PathBuf,
 }
@@ -404,7 +539,7 @@ impl ReloadableCertResolver {
     fn new(cert_path: PathBuf, key_path: PathBuf) -> Result<Arc<Self>, String> {
         let initial = load_certified_key(&cert_path, &key_path)?;
         let resolver = Arc::new(Self {
-            current: StdRwLock::new(initial),
+            current: RwLock::new(initial),
             cert_path,
             key_path,
         });
@@ -458,6 +593,67 @@ pub fn build_tls_acceptor(
     Ok(TlsAcceptor::from(Arc::new(cfg)))
 }
 
+async fn serve_pipelined_stream<S>(stream: S, client: String, engine: Arc<Engine>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+{
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (resp_tx, mut resp_rx) = mpsc::channel::<Vec<u8>>(MAX_PIPELINED_PER_CONN);
+    let sem = Arc::new(Semaphore::new(MAX_PIPELINED_PER_CONN));
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(frame) = resp_rx.recv().await {
+            if writer.write_all(&frame).await.is_err() {
+                break;
+            }
+            // Batch-drain ready responses before flushing to minimize syscalls and TLS records.
+            let mut ok = true;
+            while let Ok(more) = resp_rx.try_recv() {
+                if writer.write_all(&more).await.is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok || writer.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+
+    loop {
+        let mut len_buf = [0u8; 2];
+        let Ok(Ok(_)) =
+            tokio::time::timeout(Duration::from_secs(60), reader.read_exact(&mut len_buf)).await
+        else {
+            break;
+        };
+        let qlen = usize::from(u16::from_be_bytes(len_buf));
+        if qlen == 0 || qlen > 4096 {
+            break;
+        }
+        let mut query = vec![0u8; qlen];
+        if reader.read_exact(&mut query).await.is_err() {
+            break;
+        }
+        let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+            break;
+        };
+        let eng = Arc::clone(&engine);
+        let cli = client.clone();
+        let tx = resp_tx.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let resp = eng.resolve(&query, &cli).await;
+            if !resp.is_empty() && resp.len() <= u16::MAX as usize {
+                let _ = tx.send(frame_dns_message(&resp)).await;
+            }
+        });
+    }
+
+    drop(resp_tx);
+    let _ = tokio::time::timeout(Duration::from_secs(5), writer_task).await;
+}
+
 pub async fn run_dot_server(
     addr: SocketAddr,
     acceptor: TlsAcceptor,
@@ -471,7 +667,7 @@ pub async fn run_dot_server(
         .into_iter()
         .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
         .collect();
-    eprintln!("smarterdns: DoT listening on tls://{addr}");
+    eprintln!("smarterdns: DoT listening on tls://{addr} (pipelined)");
 
     loop {
         let (tcp, peer) = match listener.accept().await {
@@ -483,8 +679,7 @@ pub async fn run_dot_server(
         let eng = Arc::clone(&engine);
         let allowed_c = allowed.clone();
         tokio::spawn(async move {
-            let Ok(Ok(mut tls)) =
-                tokio::time::timeout(Duration::from_secs(5), acc.accept(tcp)).await
+            let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(5), acc.accept(tcp)).await
             else {
                 return;
             };
@@ -500,35 +695,7 @@ pub async fn run_dot_server(
                     return;
                 }
             }
-            let client = peer.ip().to_string();
-            loop {
-                let mut len_buf = [0u8; 2];
-                let Ok(Ok(_)) =
-                    tokio::time::timeout(Duration::from_secs(60), tls.read_exact(&mut len_buf))
-                        .await
-                else {
-                    break;
-                };
-                let qlen = usize::from(u16::from_be_bytes(len_buf));
-                if qlen == 0 || qlen > 4096 {
-                    break;
-                }
-                let mut query = vec![0u8; qlen];
-                if tls.read_exact(&mut query).await.is_err() {
-                    break;
-                }
-                let resp = eng.resolve(&query, &client).await;
-                if resp.is_empty() || resp.len() > u16::MAX as usize {
-                    continue;
-                }
-                let prefix = (resp.len() as u16).to_be_bytes();
-                if tls.write_all(&prefix).await.is_err()
-                    || tls.write_all(&resp).await.is_err()
-                    || tls.flush().await.is_err()
-                {
-                    break;
-                }
-            }
+            serve_pipelined_stream(tls, peer.ip().to_string(), eng).await;
         });
     }
 }
@@ -658,36 +825,53 @@ pub async fn run_tcp_server(addr: SocketAddr, engine: Arc<Engine>) -> Result<(),
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|e| format!("failed to bind TCP {addr}: {e}"))?;
-    eprintln!("smarterdns: TCP listening on {addr}");
+    eprintln!("smarterdns: TCP listening on {addr} (pipelined)");
     loop {
-        let Ok((mut tcp, peer)) = listener.accept().await else {
+        let Ok((tcp, peer)) = listener.accept().await else {
             continue;
         };
+        let _ = tcp.set_nodelay(true);
         let eng = Arc::clone(&engine);
         tokio::spawn(async move {
-            let client = peer.ip().to_string();
-            loop {
-                let mut len_buf = [0u8; 2];
-                if tcp.read_exact(&mut len_buf).await.is_err() {
-                    break;
-                }
-                let qlen = usize::from(u16::from_be_bytes(len_buf));
-                if qlen == 0 || qlen > 4096 {
-                    break;
-                }
-                let mut query = vec![0u8; qlen];
-                if tcp.read_exact(&mut query).await.is_err() {
-                    break;
-                }
-                let resp = eng.resolve(&query, &client).await;
-                if resp.is_empty() || resp.len() > u16::MAX as usize {
-                    continue;
-                }
-                let prefix = (resp.len() as u16).to_be_bytes();
-                if tcp.write_all(&prefix).await.is_err() || tcp.write_all(&resp).await.is_err() {
-                    break;
-                }
-            }
+            serve_pipelined_stream(tcp, peer.ip().to_string(), eng).await;
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_dns_message_prefixes_length_be() {
+        let framed = frame_dns_message(&[0x12, 0x34, 0x56]);
+        assert_eq!(framed, vec![0x00, 0x03, 0x12, 0x34, 0x56]);
+    }
+
+    #[test]
+    fn singleflight_guard_notifies_all_waiters() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let map: Mutex<InflightWaiters> = Mutex::new(HashMap::new());
+            let key = CacheKey::new("hs.fi", 1, 1);
+            let (tx1, rx1) = oneshot::channel();
+            let (tx2, rx2) = oneshot::channel();
+            map.lock().unwrap().insert(key.clone(), vec![tx1, tx2]);
+
+            let guard = SingleflightGuard {
+                map: &map,
+                key,
+                finished: false,
+            };
+            guard.complete(Some((Arc::from(&[1u8, 2, 3][..]), Arc::from("quad9"))));
+
+            let r1 = rx1.await.unwrap().unwrap();
+            let r2 = rx2.await.unwrap().unwrap();
+            assert_eq!(r1.0.as_ref(), &[1, 2, 3]);
+            assert_eq!(r2.1.as_ref(), "quad9");
+            assert!(map.lock().unwrap().is_empty());
         });
     }
 }

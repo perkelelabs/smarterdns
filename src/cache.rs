@@ -9,14 +9,24 @@ const STALE_GRACE: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
-    pub qname: String,
+    pub qname: Box<str>,
     pub qtype: u16,
     pub qclass: u16,
 }
 
+impl CacheKey {
+    pub fn new(qname: &str, qtype: u16, qclass: u16) -> Self {
+        Self {
+            qname: qname.into(),
+            qtype,
+            qclass,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CacheEntry {
-    packet: Vec<u8>,
+    packet: Box<[u8]>,
     ttl: Duration,
     inserted_at: Instant,
     expires_at: Instant,
@@ -59,21 +69,21 @@ impl DnsCache {
             let should_prefetch = entry.ttl >= Duration::from_secs(20)
                 && elapsed.as_secs_f64() >= entry.ttl.as_secs_f64() * 0.9;
             return CacheHit::Fresh {
-                packet: entry.packet.clone(),
+                packet: entry.packet.to_vec(),
                 remaining_ttl,
                 should_prefetch,
             };
         }
         if now.saturating_duration_since(entry.expires_at) <= STALE_GRACE {
             return CacheHit::Stale {
-                packet: entry.packet.clone(),
+                packet: entry.packet.to_vec(),
             };
         }
         self.entries.remove(key);
         CacheHit::Miss
     }
 
-    pub fn insert(&mut self, key: CacheKey, packet: Vec<u8>, raw_ttl_secs: u32, now: Instant) {
+    pub fn insert(&mut self, key: CacheKey, packet: &[u8], raw_ttl_secs: u32, now: Instant) {
         if self.entries.len() >= self.max_entries {
             self.evict(now);
         }
@@ -82,7 +92,7 @@ impl DnsCache {
         self.entries.insert(
             key,
             CacheEntry {
-                packet,
+                packet: packet.into(),
                 ttl,
                 inserted_at: now,
                 expires_at: now + ttl,
@@ -110,15 +120,11 @@ mod tests {
     #[test]
     fn fresh_prefetch_stale_and_expiry_lifecycle() {
         let mut cache = DnsCache::new(100);
-        let key = CacheKey {
-            qname: "hs.fi".into(),
-            qtype: 1,
-            qclass: 1,
-        };
+        let key = CacheKey::new("hs.fi", 1, 1);
         let t0 = Instant::now();
         assert_eq!(cache.get(&key, t0), CacheHit::Miss);
 
-        cache.insert(key.clone(), vec![1, 2, 3], 100, t0);
+        cache.insert(key.clone(), &[1, 2, 3], 100, t0);
         match cache.get(&key, t0 + Duration::from_secs(50)) {
             CacheHit::Fresh {
                 remaining_ttl,

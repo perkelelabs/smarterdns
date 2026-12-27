@@ -40,7 +40,7 @@ pub fn qtype_name(qtype: u16) -> &'static str {
 /// Decodes a DNS domain name starting at `offset`, guarding against compression pointer loops.
 /// Returns `(normalized_lowercase_name_without_trailing_dot, next_offset_after_name_field)`.
 pub fn decode_name(packet: &[u8], offset: usize) -> Option<(String, usize)> {
-    let mut labels: Vec<String> = Vec::new();
+    let mut out = String::with_capacity(64);
     let mut cur = offset;
     let mut next_offset: Option<usize> = None;
     let mut jumps = 0usize;
@@ -83,11 +83,16 @@ pub fn decode_name(packet: &[u8], offset: usize) -> Option<(String, usize)> {
             return None;
         }
         let label = std::str::from_utf8(&packet[cur..cur + l]).ok()?;
-        labels.push(label.to_ascii_lowercase());
+        if !out.is_empty() {
+            out.push('.');
+        }
+        for b in label.bytes() {
+            out.push(b.to_ascii_lowercase() as char);
+        }
         cur += l;
     }
 
-    Some((labels.join("."), next_offset?))
+    Some((out, next_offset?))
 }
 
 /// Parses the DNS header and first question from a query packet.

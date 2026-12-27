@@ -48,7 +48,7 @@ impl Default for Config {
             allowed_sni: Vec::new(),
             doh_path: None,
             strategy: "race".into(),
-            cache_max_entries: 50_000,
+            cache_max_entries: 10_000,
             client_ttl_max: 10,
             block_ttl: 2,
             cache_dir: "/var/lib/smarterdns/lists".into(),

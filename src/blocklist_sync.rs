@@ -2,13 +2,13 @@
 
 use crate::config::{Config, RuntimeState};
 use crate::filter::Filter;
-use std::fs;
+use std::fs::{self, File};
+use std::io::BufReader;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::RwLock;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(12 * 3600);
 
@@ -37,11 +37,14 @@ fn download_url(url: &str, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn build_filter(cfg: &Config, state: &RuntimeState, list_texts: &[String]) -> Filter {
+pub fn build_filter_from_paths(cfg: &Config, state: &RuntimeState, paths: &[PathBuf]) -> Filter {
     let mut filter = Filter::new();
-    for text in list_texts {
-        filter.load_list_text(text);
+    for path in paths {
+        if let Ok(file) = File::open(path) {
+            filter.load_list_reader(BufReader::with_capacity(64 * 1024, file));
+        }
     }
+    filter.finish_bulk_load();
     for (domain, ip_str) in &cfg.overrides {
         if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
             filter.add_override(domain, ip);
@@ -56,21 +59,35 @@ pub fn build_filter(cfg: &Config, state: &RuntimeState, list_texts: &[String]) -
     filter
 }
 
-fn load_cached_lists(cache_dir: &Path, count: usize) -> Vec<String> {
-    let mut texts = Vec::new();
+fn cached_list_paths(cache_dir: &Path, count: usize) -> Vec<PathBuf> {
+    (0..count)
+        .map(|i| list_cache_path(cache_dir, i))
+        .filter(|p| p.is_file())
+        .collect()
+}
+
+fn remaining_initial_sleep(cache_dir: &Path, count: usize) -> Option<Duration> {
+    if count == 0 {
+        return None;
+    }
+    let now = SystemTime::now();
+    let mut max_age = Duration::ZERO;
     for i in 0..count {
         let path = list_cache_path(cache_dir, i);
-        if let Ok(t) = fs::read_to_string(&path) {
-            texts.push(t);
+        let modified = fs::metadata(&path).ok()?.modified().ok()?;
+        let age = now.duration_since(modified).unwrap_or(Duration::ZERO);
+        if age >= REFRESH_INTERVAL {
+            return None;
         }
+        max_age = max_age.max(age);
     }
-    texts
+    Some(REFRESH_INTERVAL.saturating_sub(max_age))
 }
 
 pub fn load_initial_filter(cfg: &Config, state: &RuntimeState) -> Filter {
     let cache_dir = Path::new(&cfg.cache_dir);
-    let texts = load_cached_lists(cache_dir, cfg.blocklists.len());
-    build_filter(cfg, state, &texts)
+    let paths = cached_list_paths(cache_dir, cfg.blocklists.len());
+    build_filter_from_paths(cfg, state, &paths)
 }
 
 pub fn spawn_sync_task(cfg: Config, filter: Arc<RwLock<Filter>>, state: Arc<RwLock<RuntimeState>>) {
@@ -81,32 +98,48 @@ pub fn spawn_sync_task(cfg: Config, filter: Arc<RwLock<Filter>>, state: Arc<RwLo
         let cache_dir = PathBuf::from(&cfg.cache_dir);
         let _ = fs::create_dir_all(&cache_dir);
 
+        if let Some(delay) = remaining_initial_sleep(&cache_dir, cfg.blocklists.len()) {
+            let count = filter
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .block_count();
+            eprintln!(
+                "smarterdns: using cached blocklist ({count} rules), next sync in {}s",
+                delay.as_secs()
+            );
+            tokio::time::sleep(delay).await;
+        }
+
         loop {
             let urls = cfg.blocklists.clone();
             let dir = cache_dir.clone();
-            let list_texts = tokio::task::spawn_blocking(move || {
-                let mut texts = Vec::with_capacity(urls.len());
+            let cfg_clone = cfg.clone();
+            let runtime_state = state.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let next_filter_res = tokio::task::spawn_blocking(move || {
+                let mut paths = Vec::with_capacity(urls.len());
                 for (idx, url) in urls.iter().enumerate() {
                     let dest = list_cache_path(&dir, idx);
                     if let Err(err) = download_url(url, &dest) {
                         eprintln!("smarterdns: blocklist sync warning ({err})");
                     }
-                    if let Ok(content) = fs::read_to_string(&dest) {
-                        texts.push(content);
+                    if dest.is_file() {
+                        paths.push(dest);
                     }
                 }
-                texts
+                build_filter_from_paths(&cfg_clone, &runtime_state, &paths)
             })
-            .await
-            .unwrap_or_default();
+            .await;
 
-            let runtime_state = state.read().await.clone();
-            let mut next_filter = build_filter(&cfg, &runtime_state, &list_texts);
-            let old_pause = filter.read().await.pause_until();
-            next_filter.set_pause_until(old_pause);
-            let count = next_filter.block_count();
-            *filter.write().await = next_filter;
-            eprintln!("smarterdns: loaded {count} blocked domain rule(s)");
+            if let Ok(mut next_filter) = next_filter_res {
+                let count = next_filter.block_count();
+                {
+                    let mut guard = filter.write().unwrap_or_else(|e| e.into_inner());
+                    let old_pause = guard.pause_until();
+                    next_filter.set_pause_until(old_pause);
+                    *guard = next_filter;
+                }
+                eprintln!("smarterdns: loaded {count} blocked domain rule(s)");
+            }
 
             tokio::time::sleep(REFRESH_INTERVAL).await;
         }
