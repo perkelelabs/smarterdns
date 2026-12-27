@@ -22,7 +22,7 @@ fn usage() -> &'static str {
     "Usage:
   smarterdns run --config <PATH>
   smarterdns check-config --config <PATH>
-  smarterdns mobileconfig --url <DOH_URL> --ips <IP1,IP2,...> --out <PATH> [--name <NAME>]"
+  smarterdns mobileconfig (--sni <SERVER_NAME> | --url <DOH_URL>) --ips <IP1,IP2,...> --out <PATH> [--name <NAME>]"
 }
 
 fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -110,7 +110,8 @@ async fn cmd_run(config_path: &str) -> Result<(), String> {
 }
 
 fn cmd_mobileconfig(args: &[String]) -> Result<(), String> {
-    let url = flag_value(args, "--url").ok_or("--url is required")?;
+    let url = flag_value(args, "--url");
+    let sni = flag_value(args, "--sni");
     let ips_raw = flag_value(args, "--ips").ok_or("--ips is required")?;
     let out = flag_value(args, "--out").ok_or("--out is required")?;
     let name = flag_value(args, "--name").unwrap_or("smarterdns (tusby)");
@@ -119,7 +120,11 @@ fn cmd_mobileconfig(args: &[String]) -> Result<(), String> {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .collect();
-    let xml = config::render_mobileconfig(url, &ips, name);
+    let xml = match (sni, url) {
+        (Some(s), None) => config::render_mobileconfig_dot(s, &ips, name),
+        (None, Some(u)) => config::render_mobileconfig(u, &ips, name),
+        _ => return Err("exactly one of --sni or --url is required".into()),
+    };
     if let Some(parent) = Path::new(out).parent()
         && !parent.as_os_str().is_empty()
     {

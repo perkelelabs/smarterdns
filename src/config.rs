@@ -189,6 +189,8 @@ pub fn render_mobileconfig(server_url: &str, server_ips: &[String], display_name
     <dict>
       <key>DNSSettings</key>
       <dict>
+        <key>AllowFailover</key>
+        <true/>
         <key>DNSProtocol</key>
         <string>HTTPS</string>
         <key>ServerAddresses</key>
@@ -200,6 +202,75 @@ pub fn render_mobileconfig(server_url: &str, server_ips: &[String], display_name
       </dict>
       <key>PayloadDescription</key>
       <string>Encrypted DNS-over-HTTPS with ad blocking and private .wg overrides via smarterdns.</string>
+      <key>PayloadDisplayName</key>
+      <string>{esc_name}</string>
+      <key>PayloadIdentifier</key>
+      <string>fi.ip0.smarterdns.dns</string>
+      <key>PayloadType</key>
+      <string>com.apple.dnsSettings.managed</string>
+      <key>PayloadUUID</key>
+      <string>{payload_uuid}</string>
+      <key>PayloadVersion</key>
+      <integer>1</integer>
+    </dict>
+  </array>
+  <key>PayloadDisplayName</key>
+  <string>{esc_name}</string>
+  <key>PayloadIdentifier</key>
+  <string>fi.ip0.smarterdns</string>
+  <key>PayloadRemovalDisallowed</key>
+  <false/>
+  <key>PayloadType</key>
+  <string>Configuration</string>
+  <key>PayloadUUID</key>
+  <string>{profile_uuid}</string>
+  <key>PayloadVersion</key>
+  <integer>1</integer>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// Renders an Apple iOS/macOS `.mobileconfig` encrypted DNS (DoT, port 853) profile.
+pub fn render_mobileconfig_dot(
+    server_name: &str,
+    server_ips: &[String],
+    display_name: &str,
+) -> String {
+    let profile_uuid = stable_uuid(&format!("profile:dot:{server_name}"));
+    let payload_uuid = stable_uuid(&format!("payload:dot:{server_name}"));
+    let esc_sni = xml_escape(server_name.trim());
+    let esc_name = xml_escape(display_name);
+    let addrs = server_ips
+        .iter()
+        .map(|ip| format!("          <string>{}</string>", xml_escape(ip.trim())))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>PayloadContent</key>
+  <array>
+    <dict>
+      <key>DNSSettings</key>
+      <dict>
+        <key>AllowFailover</key>
+        <true/>
+        <key>DNSProtocol</key>
+        <string>TLS</string>
+        <key>ServerAddresses</key>
+        <array>
+{addrs}
+        </array>
+        <key>ServerName</key>
+        <string>{esc_sni}</string>
+      </dict>
+      <key>PayloadDescription</key>
+      <string>Encrypted DNS-over-TLS with ad blocking and private .wg overrides via smarterdns.</string>
       <key>PayloadDisplayName</key>
       <string>{esc_name}</string>
       <key>PayloadIdentifier</key>
@@ -246,8 +317,30 @@ mod tests {
             "smarterdns (ip0.fi)",
         );
         assert!(xml.contains("com.apple.dnsSettings.managed"));
+        assert!(xml.contains("<key>AllowFailover</key>\n        <true/>"));
         assert!(xml.contains("<string>HTTPS</string>"));
         assert!(xml.contains("https://dns.svc.ip0.fi:8443/deadbeef"));
+        assert!(xml.contains("95.217.73.29"));
+        assert!(xml.contains("95.217.224.163"));
+        assert!(xml.contains("95.217.200.174"));
+    }
+
+    #[test]
+    fn renders_valid_dot_mobileconfig_xml() {
+        let xml = render_mobileconfig_dot(
+            "deadbeef.dns.svc.ip0.fi",
+            &[
+                "95.217.73.29".into(),
+                "95.217.224.163".into(),
+                "95.217.200.174".into(),
+            ],
+            "smarterdns (ip0.fi)",
+        );
+        assert!(xml.contains("com.apple.dnsSettings.managed"));
+        assert!(xml.contains("<key>AllowFailover</key>\n        <true/>"));
+        assert!(xml.contains("<string>TLS</string>"));
+        assert!(xml.contains("<key>ServerName</key>"));
+        assert!(xml.contains("<string>deadbeef.dns.svc.ip0.fi</string>"));
         assert!(xml.contains("95.217.73.29"));
         assert!(xml.contains("95.217.224.163"));
         assert!(xml.contains("95.217.200.174"));
