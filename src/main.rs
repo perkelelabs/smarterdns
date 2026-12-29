@@ -22,7 +22,7 @@ fn usage() -> &'static str {
     "Usage:
   smarterdns run --config <PATH>
   smarterdns check-config --config <PATH>
-  smarterdns mobileconfig (--sni <SERVER_NAME> | --url <DOH_URL>) --ips <IP1,IP2,...> --out <PATH> [--name <NAME>]"
+  smarterdns mobileconfig (--sni <SERVER_NAME> | --url <DOH_URL>) --ips <IP1,IP2,...> --out <PATH> [--name <NAME>] [--skip-ssids <SSID1,SSID2,...>]"
 }
 
 fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -120,9 +120,15 @@ fn cmd_mobileconfig(args: &[String]) -> Result<(), String> {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .collect();
+    let skip_ssids: Vec<String> = flag_value(args, "--skip-ssids")
+        .unwrap_or("")
+        .split(',')
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
     let xml = match (sni, url) {
-        (Some(s), None) => config::render_mobileconfig_dot(s, &ips, name),
-        (None, Some(u)) => config::render_mobileconfig(u, &ips, name),
+        (Some(s), None) => config::render_mobileconfig_dot(s, &ips, name, &skip_ssids),
+        (None, Some(u)) => config::render_mobileconfig(u, &ips, name, &skip_ssids),
         _ => return Err("exactly one of --sni or --url is required".into()),
     };
     if let Some(parent) = Path::new(out).parent()
