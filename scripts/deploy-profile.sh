@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Publishes worker/ on Cloudflare Workers: https://HOST/<access label> gives the Apple DNS profile.
 # The label is not part of the upload. The sign-in comes from tokenhub ('tokenhub login cloudflare').
+# HOST must not be below a name whose CAA record only allows other issuers: Cloudflare then gets no certificate.
 # usage: deploy-profile.sh HOST ZONE DNS_DOMAIN IP1,IP2,... [NAME]
 set -euo pipefail
-[ $# -ge 4 ] || { sed -n 2,4p "$0"; exit 2; }
+[ $# -ge 4 ] || { sed -n 2,5p "$0"; exit 2; }
 HOST=$1 ZONE=$2 DNS_DOMAIN=$3 IPS=$4 NAME=${5:-smarterdns}
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 OUT=$(mktemp -d)
