@@ -167,43 +167,32 @@ fn stable_uuid(seed: &str) -> String {
     )
 }
 
-/// Renders `OnDemandRules` that leave the DNS of the network in use on `skip_ssids`, such as
-/// Wi-Fi with a login portal, which blocks encrypted DNS before login.
-fn render_on_demand_rules(skip_ssids: &[String]) -> String {
-    if skip_ssids.is_empty() {
-        return String::new();
-    }
-    let ssids = skip_ssids
-        .iter()
-        .map(|ssid| format!("            <string>{}</string>\n", xml_escape(ssid)))
-        .collect::<String>();
-    format!(
-        r#"      <key>OnDemandRules</key>
+/// Login portals block encrypted DNS, and their login pages often exist only in the DNS of the
+/// network. The first matching rule wins. The probe matches only on a 200 without a redirect, so
+/// behind a portal the last rule keeps the DNS of the network. Cellular has no portals.
+const ON_DEMAND_RULES: &str = r#"      <key>OnDemandRules</key>
       <array>
         <dict>
           <key>Action</key>
-          <string>Disconnect</string>
-          <key>SSIDMatch</key>
-          <array>
-{ssids}          </array>
+          <string>Connect</string>
+          <key>InterfaceTypeMatch</key>
+          <string>Cellular</string>
         </dict>
         <dict>
           <key>Action</key>
           <string>Connect</string>
+          <key>URLStringProbe</key>
+          <string>http://captive.apple.com/hotspot-detect.html</string>
+        </dict>
+        <dict>
+          <key>Action</key>
+          <string>Disconnect</string>
         </dict>
       </array>
-"#
-    )
-}
+"#;
 
 /// Renders an Apple iOS/macOS `.mobileconfig` encrypted DNS (DoH) profile.
-pub fn render_mobileconfig(
-    server_url: &str,
-    server_ips: &[String],
-    display_name: &str,
-    skip_ssids: &[String],
-) -> String {
-    let rules = render_on_demand_rules(skip_ssids);
+pub fn render_mobileconfig(server_url: &str, server_ips: &[String], display_name: &str) -> String {
     let profile_uuid = stable_uuid(&format!("profile:{server_url}"));
     let payload_uuid = stable_uuid(&format!("payload:{server_url}"));
     let esc_url = xml_escape(server_url);
@@ -235,7 +224,7 @@ pub fn render_mobileconfig(
         <key>ServerURL</key>
         <string>{esc_url}</string>
       </dict>
-{rules}      <key>PayloadDescription</key>
+{ON_DEMAND_RULES}      <key>PayloadDescription</key>
       <string>Encrypted DNS-over-HTTPS with ad blocking and private .wg overrides via smarterdns.</string>
       <key>PayloadDisplayName</key>
       <string>{esc_name}</string>
@@ -272,9 +261,7 @@ pub fn render_mobileconfig_dot(
     server_name: &str,
     server_ips: &[String],
     display_name: &str,
-    skip_ssids: &[String],
 ) -> String {
-    let rules = render_on_demand_rules(skip_ssids);
     let profile_uuid = stable_uuid(&format!("profile:dot:{server_name}"));
     let payload_uuid = stable_uuid(&format!("payload:dot:{server_name}"));
     let esc_sni = xml_escape(server_name.trim());
@@ -306,7 +293,7 @@ pub fn render_mobileconfig_dot(
         <key>ServerName</key>
         <string>{esc_sni}</string>
       </dict>
-{rules}      <key>PayloadDescription</key>
+{ON_DEMAND_RULES}      <key>PayloadDescription</key>
       <string>Encrypted DNS-over-TLS with ad blocking and private .wg overrides via smarterdns.</string>
       <key>PayloadDisplayName</key>
       <string>{esc_name}</string>
@@ -352,9 +339,8 @@ mod tests {
                 "95.217.200.174".into(),
             ],
             "smarterdns (ip0.fi)",
-            &[],
         );
-        assert!(!xml.contains("OnDemandRules"));
+        assert!(xml.contains(ON_DEMAND_RULES));
         assert!(xml.contains("com.apple.dnsSettings.managed"));
         assert!(xml.contains("<key>AllowFailover</key>\n        <true/>"));
         assert!(xml.contains("<string>HTTPS</string>"));
@@ -374,9 +360,8 @@ mod tests {
                 "95.217.200.174".into(),
             ],
             "smarterdns (ip0.fi)",
-            &[],
         );
-        assert!(!xml.contains("OnDemandRules"));
+        assert!(xml.contains(ON_DEMAND_RULES));
         assert!(xml.contains("com.apple.dnsSettings.managed"));
         assert!(xml.contains("<key>AllowFailover</key>\n        <true/>"));
         assert!(xml.contains("<string>TLS</string>"));
@@ -388,18 +373,11 @@ mod tests {
     }
 
     #[test]
-    fn skipped_ssids_come_before_the_catch_all_rule() {
-        let xml = render_mobileconfig_dot(
-            "deadbeef.dns.svc.ip0.fi",
-            &["95.217.73.29".into()],
-            "smarterdns",
-            &["Plane WiFi".into(), "A & B".into()],
-        );
-        let skip = xml.find("<string>Disconnect</string>").unwrap();
-        let connect = xml.find("<string>Connect</string>").unwrap();
-        assert!(skip < connect);
-        assert!(xml[skip..connect].contains("<string>Plane WiFi</string>"));
-        assert!(xml[skip..connect].contains("<string>A &amp; B</string>"));
+    fn portal_probe_comes_before_the_catch_all_rule() {
+        let probe = ON_DEMAND_RULES.find("URLStringProbe").unwrap();
+        let disconnect = ON_DEMAND_RULES.find("Disconnect").unwrap();
+        assert!(probe < disconnect);
+        assert!(!ON_DEMAND_RULES[disconnect..].contains("Match"));
     }
 
     #[test]
