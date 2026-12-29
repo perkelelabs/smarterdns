@@ -13,6 +13,10 @@ A fast, CGNAT-immune local and LAN DNS multiplexer with built-in ad blocking (Pi
 
 See [PLAN.md](PLAN.md) for the full architecture and implementation specification.
 
+## Apple DNS profile
+
+`smarterdns mobileconfig` writes the profile for iOS and macOS. To install it on a phone from anywhere, `scripts/deploy-profile.sh` publishes a small Cloudflare Worker (`worker/`). `https://<host>/<access label>` then returns the profile, where the access label is the first part of a name in `allowed_sni`. The Worker does not store or check the label: a wrong one gives a profile that the servers refuse.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
